@@ -1,163 +1,89 @@
-name: Build App
+name: Build and test
 
 on:
+  push:
+    branches:
+      - improvement/full-project
+  pull_request:
+    branches:
+      - master
   workflow_dispatch:
-    inputs:
-      debug:
-        description: 'Debug'
-        type: boolean
-        required: false
-        default: false
 
-      prerelease:
-        description: 'Prerelease'
-        type: boolean
-        required: false
-        default: false
+permissions:
+  contents: read
+
+concurrency:
+  group: shizuku-wirelessdebug-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build:
+  verify:
+    name: Unit tests, lint and debug APK
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
-      artifact-metadata: write
-
-    env:
-      KEYSTORE: ${{ secrets.KEYSTORE }}
-
-    outputs:
-      versionName: ${{ steps.buildWithGradle.outputs.versionName }}
-      artifactName: ${{ steps.buildWithGradle.outputs.artifactName }}
+    timeout-minutes: 45
 
     steps:
-      - name: Checkout
+      - name: Checkout source and API submodule
         uses: actions/checkout@v6
         with:
-          ref: ${{ inputs.prerelease && 'beta' || 'master' }}
-          submodules: 'recursive'
-          fetch-depth: 0
+          ref: ${{ github.ref }}
+          submodules: recursive
+          fetch-depth: 1
 
-      - name: Setup Java
+      - name: Set up Java 21
         uses: actions/setup-java@v5
         with:
-          distribution: 'temurin'
+          distribution: temurin
           java-version: '21'
 
-      - name: Validate Signing Config
-        run: |
-          if [ "${{ inputs.debug }}" = "false" ] && [ "$KEYSTORE" = "" ]; then
-            echo "::error::Signing secrets not configured. Signing secrets are required for release builds."
-            exit 1
-          fi
-
-      - name: Create signing.properties
-        if: ${{ !inputs.debug && env.KEYSTORE != '' }}
-        run: |
-          echo KEYSTORE_PASSWORD=${{ secrets.KEYSTORE_PASSWORD }} > signing.properties
-          echo KEYSTORE_ALIAS=${{ secrets.KEYSTORE_ALIAS }} >> signing.properties
-          echo KEYSTORE_ALIAS_PASSWORD='${{ secrets.KEYSTORE_ALIAS_PASSWORD }}' >> signing.properties
-          echo KEYSTORE_FILE=../key.jks >> signing.properties
-          echo ${{ secrets.KEYSTORE }} | base64 --decode > key.jks
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v5
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
         with:
-          build-scan-publish: true
-          build-scan-terms-of-use-url: "https://gradle.com/terms-of-service"
-          build-scan-terms-of-use-agree: "yes"
+          packages: platform-tools
 
-      - name: Build with Gradle
-        id: buildWithGradle
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v5
+
+      - name: Accept Android SDK licenses
+        run: yes | sdkmanager --licenses >/dev/null
+
+      - name: Run unit tests
         run: |
-          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
-          echo 'org.gradle.caching=true' >> gradle.properties
-          echo 'org.gradle.parallel=true' >> gradle.properties
+          chmod +x ./gradlew
+          ./gradlew --no-daemon --stacktrace :manager:testDebugUnitTest
 
-          if [ "${{ inputs.debug }}" = "true" ]; then
-            CMD="./gradlew :manager:assembleDebug"
-            APK_DIR="manager/build/outputs/apk/debug"
+      - name: Run Android Lint
+        id: lint
+        continue-on-error: true
+        run: ./gradlew --no-daemon --stacktrace :manager:lintDebug
+
+      - name: Assemble debug APK
+        run: ./gradlew --no-daemon --stacktrace :manager:assembleDebug
+
+      - name: Report lint status
+        if: always()
+        run: |
+          if [ "${{ steps.lint.outcome }}" = "success" ]; then
+            echo "Android Lint passed."
           else
-            CMD="./gradlew :manager:assembleRelease"
-            APK_DIR="manager/build/outputs/apk/release"
+            echo "::warning::Android Lint reported existing project issues. See uploaded report."
           fi
 
-          [ "${{ inputs.prerelease }}" = "true" ] && CMD="$CMD -Pbeta"
-
-          chmod +x gradlew
-          eval $CMD > build.log 2>&1 || { gh release create "buildlog-${{ github.run_id }}" build.log --repo "${{ github.repository }}" --title "Build log" --notes "log" --prerelease; exit 1; }
-          FILE=$(ls "$APK_DIR"/*.apk)
-
-          VERSION=$(echo "$(basename "$FILE")" | sed -E 's/^shizuku-(.*)-(debug|release)\.apk/\1/')
-
-          ARTIFACT_NAME="shizuku-$VERSION"
-          [ "${{ inputs.debug }}" = "true" ] && ARTIFACT_NAME="${ARTIFACT_NAME}-debug"
-          ARTIFACT_NAME="${ARTIFACT_NAME}.apk"
-
-          RENAMED="$FILE"
-          if [ "$(basename "$FILE")" != "$ARTIFACT_NAME" ]; then
-            RENAMED="$(dirname "$FILE")/$ARTIFACT_NAME"
-            mv "$FILE" "$RENAMED"
-          fi
-
-          echo "versionName=$VERSION" >> $GITHUB_OUTPUT
-          echo "artifactName=$ARTIFACT_NAME" >> $GITHUB_OUTPUT
-          echo "filePath=$RENAMED" >> $GITHUB_OUTPUT
-
-      - name: Publish test release
-        if: ${{ inputs.debug }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "debug-${{ github.run_id }}" "${{ steps.buildWithGradle.outputs.filePath }}" --repo "${{ github.repository }}" --title "Debug build" --notes "Debug APK" --prerelease
-
-      - name: Upload Artifact
+      - name: Upload debug APK
         uses: actions/upload-artifact@v6
         with:
-          name: ${{ steps.buildWithGradle.outputs.artifactName }}
-          path: ${{ steps.buildWithGradle.outputs.filePath }}
+          name: shizuku-wirelessdebug-validation-${{ github.sha }}
+          path: manager/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
 
-      - name: Attest Build Provenance
-        if: ${{ success() && !inputs.debug }}
-        uses: actions/attest-build-provenance@v3
+      - name: Upload test and lint reports
+        if: always()
+        uses: actions/upload-artifact@v6
         with:
-          subject-path: manager/build/outputs/apk/release/*.apk
-
-  release:
-    if: ${{ !inputs.debug }}
-    needs: [build]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-
-      - name: Create Release Tag
-        run: |
-          VERSION="${{ needs.build.outputs.versionName }}"
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag "$VERSION" -m "Release version $VERSION"
-          git push origin "$VERSION"
-
-      - name: Download Artifact
-        uses: actions/download-artifact@v7
-        with:
-          name: ${{ needs.build.outputs.artifactName }}
-          path: files
-
-      - name: Create Draft Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_VERSION: ${{ needs.build.outputs.versionName }}
-        run: |
-          FLAGS="--draft"
-          [ "${{ inputs.prerelease }}" = "true" ] && FLAGS="$FLAGS --prerelease"
-          gh release create "$RELEASE_VERSION" files/*.apk $FLAGS
+          name: shizuku-wirelessdebug-reports-${{ github.sha }}
+          path: |
+            manager/build/reports/tests/
+            manager/build/reports/lint-results-debug.html
+          if-no-files-found: ignore
+          retention-days: 14

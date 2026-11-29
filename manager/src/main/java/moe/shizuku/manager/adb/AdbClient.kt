@@ -19,6 +19,7 @@ import rikka.core.util.BuildUtils
 import java.io.Closeable
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.IOException
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -29,7 +30,7 @@ private const val TAG = "AdbClient"
 
 class AdbClient(private val host: String, private val port: Int, private val key: AdbKey) : Closeable {
 
-    private lateinit var socket: Socket
+    private var socket: Socket? = null
     private lateinit var plainInputStream: DataInputStream
     private lateinit var plainOutputStream: DataOutputStream
 
@@ -43,13 +44,27 @@ class AdbClient(private val host: String, private val port: Int, private val key
     private val outputStream get() = if (useTls) tlsOutputStream else plainOutputStream
 
     fun connect() {
-        val socket = Socket()
-        val address = InetSocketAddress(host, port)
-        socket.connect(address, 5000)
+        check(socket == null) { "ADB client is already connected" }
+        try {
+            connectInternal()
+        } catch (e: Exception) {
+            runCatching { tlsSocket.close() }
+            runCatching { socket?.close() }
+            socket = null
+            useTls = false
+            throw e
+        }
+    }
 
-        socket.tcpNoDelay = true
-        plainInputStream = DataInputStream(socket.getInputStream())
-        plainOutputStream = DataOutputStream(socket.getOutputStream())
+    private fun connectInternal() {
+        val connectedSocket = Socket()
+        socket = connectedSocket
+        val address = InetSocketAddress(host, port)
+        connectedSocket.connect(address, 5000)
+
+        connectedSocket.tcpNoDelay = true
+        plainInputStream = DataInputStream(connectedSocket.getInputStream())
+        plainOutputStream = DataOutputStream(connectedSocket.getOutputStream())
 
         write(A_CNXN, A_VERSION, A_MAXDATA, "host::")
 
@@ -61,7 +76,7 @@ class AdbClient(private val host: String, private val port: Int, private val key
             write(A_STLS, A_STLS_VERSION, 0)
 
             val sslContext = key.sslContext
-            tlsSocket = sslContext.socketFactory.createSocket(socket, host, port, true) as SSLSocket
+            tlsSocket = sslContext.socketFactory.createSocket(connectedSocket, host, port, true) as SSLSocket
             tlsSocket.startHandshake()
             Log.d(TAG, "Handshake succeeded.")
 
@@ -71,7 +86,7 @@ class AdbClient(private val host: String, private val port: Int, private val key
 
             message = read()
         } else if (message.command == A_AUTH) {
-            if (message.command != A_AUTH && message.arg0 != ADB_AUTH_TOKEN) error("not A_AUTH ADB_AUTH_TOKEN")
+            if (message.arg0 != ADB_AUTH_TOKEN) error("not ADB_AUTH_TOKEN")
             write(A_AUTH, ADB_AUTH_SIGNATURE, 0, key.sign(message.data))
 
             message = read()
@@ -139,11 +154,13 @@ class AdbClient(private val host: String, private val port: Int, private val key
         val checksum = buffer.int
         val magic = buffer.int
         val data: ByteArray?
-        if (dataLength >= 0) {
-            data = ByteArray(dataLength)
-            inputStream.readFully(data, 0, dataLength)
+        if (dataLength < 0 || dataLength > MAX_ADB_DATA_SIZE) {
+            throw IOException("Invalid ADB payload length: $dataLength")
+        }
+        data = if (dataLength == 0) {
+            null
         } else {
-            data = null
+            ByteArray(dataLength).also { inputStream.readFully(it) }
         }
         val message = AdbMessage(command, arg0, arg1, dataLength, checksum, magic, data)
         message.validateOrThrow()
@@ -152,32 +169,16 @@ class AdbClient(private val host: String, private val port: Int, private val key
     }
 
     override fun close() {
-        try {
-            plainInputStream.close()
-        } catch (e: Throwable) {
-        }
-        try {
-            plainOutputStream.close()
-        } catch (e: Throwable) {
-        }
-        try {
-            socket.close()
-        } catch (e: Exception) {
-        }
+        // Closing the socket also closes its TLS wrapper and both streams.
+        runCatching { tlsSocket.close() }
+        runCatching { socket?.close() }
+        socket = null
+        useTls = false
+    }
 
-        if (useTls) {
-            try {
-                tlsInputStream.close()
-            } catch (e: Throwable) {
-            }
-            try {
-                tlsOutputStream.close()
-            } catch (e: Throwable) {
-            }
-            try {
-                tlsSocket.close()
-            } catch (e: Exception) {
-            }
-        }
+    private companion object {
+        // ADB's negotiated packet size is normally 4 KiB; allow larger peer
+        // implementations while keeping untrusted length fields bounded.
+        const val MAX_ADB_DATA_SIZE = 1024 * 1024
     }
 }
