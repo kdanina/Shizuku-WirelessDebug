@@ -11,8 +11,12 @@ import android.util.Log
 import android.widget.Toast
 import androidx.lifecycle.Observer
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.GlobalScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import moe.shizuku.manager.MainActivity
 import moe.shizuku.manager.R
 import moe.shizuku.manager.ShizukuSettings
@@ -55,6 +59,8 @@ class AdbPairingService : Service() {
     }
 
     private var adbMdns: AdbMdns? = null
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var pairingJob: kotlinx.coroutines.Job? = null
 
     private val observer = Observer<Int> { port ->
         Log.i(tag, "Pairing service port: $port")
@@ -139,11 +145,14 @@ class AdbPairingService : Service() {
         if (!started) return
         started = false
         adbMdns?.stop()
+        adbMdns = null
     }
 
     override fun onDestroy() {
-        super.onDestroy()
+        pairingJob?.cancel()
+        serviceScope.cancel()
         stopSearch()
+        super.onDestroy()
     }
 
     private fun onStart(): Notification {
@@ -152,25 +161,25 @@ class AdbPairingService : Service() {
     }
 
     private fun onInput(code: String, port: Int): Notification {
-        GlobalScope.launch(Dispatchers.IO) {
-            val host = "127.0.0.1"
-
-            val key = try {
-                AdbKey(PreferenceAdbKeyStore(ShizukuSettings.getPreferences()), "shizuku")
-            } catch (e: Throwable) {
-                e.printStackTrace()
-                return@launch
-            }
-
-            AdbPairingClient(host, port, code, key).runCatching {
-                start()
-            }.onFailure {
-                handleResult(false, it)
-            }.onSuccess {
-                handleResult(it, null)
+        pairingJob?.cancel()
+        pairingJob = serviceScope.launch {
+            try {
+                val success = withContext(Dispatchers.IO) {
+                    val key = AdbKey(
+                        PreferenceAdbKeyStore(ShizukuSettings.getPreferences()),
+                        "shizuku"
+                    )
+                    AdbPairingClient("127.0.0.1", port, code, key).use { client ->
+                        client.start()
+                    }
+                }
+                handleResult(success, null)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                handleResult(false, e)
             }
         }
-
         return workingNotification
     }
 

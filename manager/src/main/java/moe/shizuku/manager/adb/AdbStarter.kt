@@ -82,20 +82,34 @@ object AdbStarter {
     }
 
     suspend fun stopTcp(context: Context, port: Int) {
-        runCatching {
-            val cr = context.contentResolver
-            val hadUsbDebugging = Settings.Global.getInt(cr, Settings.Global.ADB_ENABLED, 0) == 1
-            val canWriteSettings =
+        val resolver = context.contentResolver
+        var originalUsbDebugging = false
+        var canWriteSecureSettings = false
+        var temporarilyEnabledUsbDebugging = false
+        var stateChanged = false
+        var failure: Exception? = null
+
+        try {
+            originalUsbDebugging = Settings.Global.getInt(
+                resolver, Settings.Global.ADB_ENABLED, 0
+            ) == 1
+            canWriteSecureSettings =
                 context.checkSelfPermission(WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED
-            if (canWriteSettings) {
-                Settings.Global.putInt(cr, Settings.Global.ADB_ENABLED, 1)
-                Settings.Global.putLong(cr, "adb_allowed_connection_time", 0L)
+
+            if (!originalUsbDebugging && canWriteSecureSettings) {
+                temporarilyEnabledUsbDebugging =
+                    Settings.Global.putInt(resolver, Settings.Global.ADB_ENABLED, 1)
+                if (temporarilyEnabledUsbDebugging) {
+                    Settings.Global.putLong(resolver, "adb_allowed_connection_time", 0L)
+                }
             }
 
-            val adbEnabled = Settings.Global.getInt(cr, Settings.Global.ADB_ENABLED, 0)
-            if (adbEnabled == 0) throw IllegalStateException("ADB is not enabled")
+            if (Settings.Global.getInt(resolver, Settings.Global.ADB_ENABLED, 0) == 0) {
+                throw IllegalStateException("ADB is not enabled")
+            }
 
             ShizukuStateMachine.set(ShizukuStateMachine.State.STOPPING)
+            stateChanged = true
             val key = AdbKey(PreferenceAdbKeyStore(ShizukuSettings.getPreferences()), "shizuku")
             withContext(Dispatchers.IO) {
                 AdbClient("127.0.0.1", port, key).use { client ->
@@ -103,26 +117,35 @@ object AdbStarter {
                     client.command("usb:")
                 }
             }
-            // USB debugging was only borrowed to issue the command — restore it
-            if (!hadUsbDebugging && canWriteSettings) {
-                Settings.Global.putInt(cr, Settings.Global.ADB_ENABLED, 0)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            failure = e
+        } finally {
+            // Restore the user's original USB debugging state even when the
+            // socket, ADB command, or coroutine fails.
+            if (!originalUsbDebugging && temporarilyEnabledUsbDebugging && canWriteSecureSettings) {
+                runCatching {
+                    Settings.Global.putInt(resolver, Settings.Global.ADB_ENABLED, 0)
+                }
             }
-            // Resolve the STOPPING state we set above: closing the TCP port does
-            // not kill an already-running server, and if nothing was running the
-            // state must return to STOPPED rather than stick at STOPPING (which
-            // would suppress the watchdog's dead-check).
-            ShizukuStateMachine.update()
-        }.onFailure {
-            // Never leave the state stuck at STOPPING
-            ShizukuStateMachine.update()
+            if (stateChanged) {
+                ShizukuStateMachine.update()
+            }
+        }
+
+        failure?.let { error ->
             if (EnvironmentUtils.getAdbTcpPort() > 0) {
                 withContext(Dispatchers.Main) {
-                    val errorMsg = when (it) {
+                    val errorMsg = when (error) {
                         is AdbKeyException -> context.getString(R.string.adb_error_key_store)
-                        else -> it.message
+                        else -> error.message
                     }
-                    Toast.makeText(context, context.getString(R.string.adb_error_stop_tcp) + ". ${errorMsg}", Toast.LENGTH_LONG)
-                        .show()
+                    Toast.makeText(
+                        context,
+                        context.getString(R.string.adb_error_stop_tcp) + ". ${errorMsg}",
+                        Toast.LENGTH_LONG
+                    ).show()
                 }
             }
         }
